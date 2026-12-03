@@ -79,6 +79,23 @@ AdGuard Home 的 DoH 上游只接受 `https://`，所以想让 AGH 用它，必�
 
 压测（经 EdgeOne 全链路，2026-11-01）：200 请求 / 50 并发，全部 200，零错误；压测后服务 RSS 13MB、CPU 0.2%，`/metrics` 显示 `upstream_errors: 0`。
 
+## 性能基准与高并发调优
+
+仓库内置两个可复现基准，覆盖回源热路径和缓存命中路径：
+
+```bash
+go test ./...
+go test -race ./...
+go test -run '^$' -bench BenchmarkServeHTTP -benchmem -benchtime=5s -count=3
+```
+
+2026-12-03 本机直连压测与优化结果见 [`docs/performance.md`](../docs/performance.md)。要点：
+
+- 回源热路径约 `2900ns → 2405ns / 请求`，分配 `1848B → 1496B / 请求`；
+- 缓存命中约 `1340ns → 1000ns / 请求`，分配 `808B → 592B / 请求`；
+- 默认 `MAX_INFLIGHT=512` 在 1000 并发时约 21% 请求返回 503；可信内网可尝试 `MAX_INFLIGHT=2048..4096`、`MAX_CONNS_PER_HOST=256..512`，但必须同步监控内存、文件描述符和上游健康；
+- 公共 DoH 的 429/出口限制通常先于 Go 软件上限，调参前应先区分上游错误与应用瓶颈。
+
 systemd 侧还叠了 cgroup 硬护栏，Go 运行时失控也不会拖垮整机：
 
 ```ini

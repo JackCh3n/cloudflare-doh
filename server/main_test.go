@@ -2,9 +2,11 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"testing"
 )
@@ -74,6 +76,81 @@ func TestResolveTarget(t *testing.T) {
 		if ok != c.ok || got != c.want {
 			t.Errorf("resolveTarget(%q) = (%q,%v)，期望 (%q,%v)", c.path, got, ok, c.want, c.ok)
 		}
+	}
+}
+
+func TestCompiledTargets(t *testing.T) {
+	cfg := Config{Mappings: defaultMappings, DefaultUpstream: "cloudflare"}
+	cfg.compileTargets()
+	provider, target, ok := cfg.resolveTargetURL("/google/query-dns", "dns=abc")
+	if !ok || provider != "google" || target.String() != "https://dns.google/dns-query?dns=abc" {
+		t.Fatalf("编译路由解析失败: provider=%q target=%v ok=%v", provider, target, ok)
+	}
+	if _, target, ok := cfg.resolveTargetURL("/dns-query", "dns=abc"); !ok || target.String() != "https://one.one.one.one/dns-query?dns=abc" {
+		t.Fatalf("裸路径编译路由失败: target=%v ok=%v", target, ok)
+	}
+}
+
+func TestNewUpstreamRequestStripsHopHeaders(t *testing.T) {
+	src := http.Header{
+		"Accept":          {"application/dns-message"},
+		"Accept-Encoding": {"gzip"},
+		"Connection":      {"keep-alive"},
+		"Content-Length":  {"999"},
+		"Host":            {"evil.example"},
+		"X-Test":          {"a", "b"},
+	}
+	target, _ := url.Parse("https://dns.google/dns-query?dns=abc")
+	req := newUpstreamRequest(context.Background(), http.MethodPost, target, src, []byte("abc"))
+	if req.Host != "dns.google" || req.ContentLength != 3 {
+		t.Fatalf("Host/ContentLength 未按上游重建: host=%q length=%d", req.Host, req.ContentLength)
+	}
+	for _, name := range []string{"Accept-Encoding", "Connection", "Content-Length", "Host"} {
+		if req.Header.Get(name) != "" {
+			t.Errorf("不应转发 %s: %q", name, req.Header.Get(name))
+		}
+	}
+	if got := req.Header.Values("X-Test"); len(got) != 2 || got[0] != "a" || got[1] != "b" {
+		t.Errorf("普通请求头未保留: %v", got)
+	}
+	body, _ := io.ReadAll(req.Body)
+	if string(body) != "abc" {
+		t.Errorf("请求体未保留: %q", body)
+	}
+}
+
+func TestRoundTripUpstreamRedirect(t *testing.T) {
+	var hosts []string
+	rt := &roundTripFunc{fn: func(r *http.Request) (*http.Response, error) {
+		hosts = append(hosts, r.URL.Host)
+		if len(hosts) == 1 {
+			return &http.Response{
+				StatusCode: http.StatusFound,
+				Header:     http.Header{"Location": {"https://example.com/next"}},
+				Body:       io.NopCloser(strings.NewReader("")),
+			}, nil
+		}
+		if r.Header.Get("Authorization") != "" || r.Header.Get("Cookie") != "" {
+			t.Error("跨主机重定向不应携带敏感头")
+		}
+		if r.Header.Get("X-Test") != "ok" {
+			t.Error("跨主机重定向应保留普通头")
+		}
+		return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader("ok"))}, nil
+	}}
+	s := newServer(Config{Mappings: defaultMappings})
+	s.client = &http.Client{Transport: rt}
+	target, _ := url.Parse("https://one.one.one.one/dns-query")
+	req := newUpstreamRequest(context.Background(), http.MethodGet, target, http.Header{
+		"Authorization": {"secret"}, "Cookie": {"session=secret"}, "X-Test": {"ok"},
+	}, nil)
+	resp, err := s.roundTripUpstream(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if len(hosts) != 2 || hosts[0] != "one.one.one.one" || hosts[1] != "example.com" {
+		t.Fatalf("重定向主机顺序错误: %v", hosts)
 	}
 }
 

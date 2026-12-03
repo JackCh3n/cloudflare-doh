@@ -44,6 +44,12 @@
 - 新增 `npm run camo:sync`（伪装页三处同步）与 `npm run test:camo`（无头浏览器设备模拟截图验证；原 `--window-size=375,667` 的做法在 Windows 上拍不到手机布局，压扁的图标也能通过）
 - 新增 `npm run camo:chrome`：伪装页 ↔ 本机 Chrome 真实错误页对照（60 种视口的布局、7 张截图逐像素、多语言文案）；Chrome 改版后用它量出伪装页哪里要跟着改
 
+### 性能与压测
+
+- Go 版启动时预编译路由/上游 URL，缓存命中只解析 provider；回源请求绕过重复 URL 解析与 Header 深拷贝，直接使用 `Transport.RoundTrip`，保留整体超时、重定向、307/308 请求体重放和跨主机敏感头剥离
+- Go 版缓存命中将事务 ID 改写与 TTL 递减合并为一次复制；候选链改用栈上小数组，减少每请求分配
+- 新增 `BenchmarkServeHTTPUpstreamMiss` / `BenchmarkServeHTTPCacheHit` 和完整压测记录：回源热路径约 `2900ns → 2405ns`，缓存命中约 `1340ns → 1000ns`；真实链路、其他分支对照、上限分析与 Rust 重构结论见 [`docs/performance.md`](docs/performance.md)
+
 ### 构建与发布
 
 - CI 把版本号编进二进制与镜像（`-X main.version`）

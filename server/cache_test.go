@@ -141,6 +141,13 @@ func TestDNSMessageHelpers(t *testing.T) {
 	if got := rewriteID(resp, 0xBEEF); got[0] != 0xBE || got[1] != 0xEF {
 		t.Errorf("rewriteID 失败: %x", got[:2])
 	}
+	combined := rewriteCachedResponse(resp, 100, 0xBEEF)
+	if combined[0] != 0xBE || combined[1] != 0xEF || dnsMinTTL(combined) != 200 {
+		t.Errorf("rewriteCachedResponse 未同时改写 ID/TTL: id=%x ttl=%d", combined[:2], dnsMinTTL(combined))
+	}
+	if dnsMinTTL(resp) != 300 || resp[0] != 0x33 || resp[1] != 0x44 {
+		t.Error("rewriteCachedResponse 不应修改原缓存报文")
+	}
 	// 畸形报文不应 panic
 	if _, ok := parseDNSQuery([]byte{1, 2, 3}); ok {
 		t.Error("短报文不应解析成功")

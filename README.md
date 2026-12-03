@@ -58,7 +58,8 @@ cloudflare-doh/
 │       └── release.yml   # 推 main → 按 package.json 版本自动打 tag、发 Releases、推 GHCR
 ├── dist/edgeone/         # 手动上传产物（git 忽略，npm run pack:edgeone 生成）
 ├── docs/
-│   └── adguard-home.md   # AdGuard Home 分流配置、延迟实测、腾讯游戏等分流清单
+│   ├── adguard-home.md   # AdGuard Home 分流配置、延迟实测、腾讯游戏等分流清单
+│   └── performance.md    # Go 直连压测、性能优化、上限分析与 Rust 重构评估
 ├── wrangler.jsonc        # Cloudflare 部署配置
 ├── CHANGELOG.md          # 版本记录（SemVer，随发布更新）
 └── package.json

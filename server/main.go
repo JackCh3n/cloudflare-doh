@@ -35,6 +35,7 @@ import (
 	"mime"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/signal"
 	"runtime/debug"
@@ -99,8 +100,17 @@ type Config struct {
 	CBCooldown  time.Duration // 熔断冷却时长
 	Failover    []string      // 请求的上游熔断后，按此顺序尝试其它上游
 
+	// 启动时编译的只读路由表，避免每个请求重新遍历 map、排序和解析 URL
+	exactTargets    map[string]compiledTarget
+	providerTargets map[string]*url.URL
+
 	// 上游建连超时，0 = dialTimeout（留给测试缩短黑洞上游的等待时间）
 	DialTimeout time.Duration
+}
+
+type compiledTarget struct {
+	provider string
+	url      *url.URL
 }
 
 // defaultMappings 与 Worker 版保持一致
@@ -679,9 +689,92 @@ func dohEndpointPath(m Mapping) string {
 	return "/dns-query"
 }
 
+// compileTargets 在启动时编译常用路径和上游端点。带动态后缀的路径仍走 resolveTarget 的
+// 最长前缀逻辑；标准 DoH 路径、裸路径和故障转移端点不再每个请求重新排序/解析 URL。
+func (c *Config) compileTargets() {
+	c.exactTargets = make(map[string]compiledTarget)
+	c.providerTargets = make(map[string]*url.URL)
+
+	prefixes := make([]string, 0, len(c.Mappings))
+	for prefix := range c.Mappings {
+		prefixes = append(prefixes, prefix)
+	}
+	sort.Slice(prefixes, func(i, j int) bool { return len(prefixes[i]) > len(prefixes[j]) })
+
+	for _, prefix := range prefixes {
+		m := c.Mappings[prefix]
+		if m.TargetDomain == "" {
+			continue
+		}
+		provider := strings.TrimPrefix(prefix, "/")
+		base, err := url.Parse("https://" + m.TargetDomain + dohEndpointPath(m))
+		if err != nil {
+			continue
+		}
+		if _, exists := c.providerTargets[provider]; !exists {
+			c.providerTargets[provider] = base
+		}
+
+		add := func(path, targetPath string) {
+			// 前缀更长的路由先写入，精确路径冲突时保持最长前缀优先
+			if _, exists := c.exactTargets[path]; exists {
+				return
+			}
+			u, err := url.Parse("https://" + m.TargetDomain + targetPath)
+			if err == nil {
+				c.exactTargets[path] = compiledTarget{provider: provider, url: u}
+			}
+		}
+		add(prefix, "/")
+		if !strings.HasSuffix(prefix, "/") {
+			add(prefix+"/", "/")
+		}
+		for from, to := range m.PathMapping {
+			add(joinRoutePath(prefix, from), normalizeTargetPath(to))
+		}
+	}
+
+	defaultProvider := strings.TrimPrefix(c.DefaultUpstream, "/")
+	if base, ok := c.providerTargets[defaultProvider]; ok {
+		for _, path := range []string{"/dns-query", "/query-dns"} {
+			if _, exists := c.exactTargets[path]; !exists {
+				c.exactTargets[path] = compiledTarget{provider: defaultProvider, url: base}
+			}
+		}
+	}
+}
+
+func joinRoutePath(prefix, rest string) string {
+	if strings.HasSuffix(prefix, "/") {
+		return prefix + strings.TrimPrefix(rest, "/")
+	}
+	if strings.HasPrefix(rest, "/") {
+		return prefix + rest
+	}
+	return prefix + "/" + rest
+}
+
+func normalizeTargetPath(path string) string {
+	if path == "" {
+		return "/"
+	}
+	if !strings.HasPrefix(path, "/") {
+		return "/" + path
+	}
+	return path
+}
+
 // providerTarget 构造指定上游的 DoH 目标 URL（裸路径与故障转移共用）
 func (c Config) providerTarget(provider, rawQuery string) (string, bool) {
-	m, ok := c.Mappings["/"+strings.TrimPrefix(provider, "/")]
+	name := strings.TrimPrefix(provider, "/")
+	if c.providerTargets != nil {
+		if base, ok := c.providerTargets[name]; ok {
+			u := *base
+			u.RawQuery = rawQuery
+			return u.String(), true
+		}
+	}
+	m, ok := c.Mappings["/"+name]
 	if !ok || m.TargetDomain == "" {
 		return "", false
 	}
@@ -692,12 +785,46 @@ func (c Config) providerTarget(provider, rawQuery string) (string, bool) {
 	return u, true
 }
 
+// resolveProvider 只判断请求走哪个上游，不构造目标 URL。缓存命中路径只需要 provider
+// 生成缓存键，把 URL 分配推迟到真正回源时，避免每次命中都分配一个 url.URL。
+func (c Config) resolveProvider(path string) (string, bool) {
+	if target, ok := c.exactTargets[path]; ok {
+		return target.provider, true
+	}
+	var prefix string
+	for p := range c.Mappings {
+		if strings.HasPrefix(path, p) && len(p) > len(prefix) {
+			prefix = p
+		}
+	}
+	if prefix == "" {
+		bare := strings.TrimRight(path, "/")
+		if bare == "/dns-query" || bare == "/query-dns" {
+			name := strings.TrimPrefix(c.DefaultUpstream, "/")
+			if m, ok := c.Mappings["/"+name]; ok && m.TargetDomain != "" {
+				return name, true
+			}
+		}
+		return "", false
+	}
+	if c.Mappings[prefix].TargetDomain == "" {
+		return "", false
+	}
+	return strings.TrimPrefix(prefix, "/"), true
+}
+
 // resolveTarget 返回（上游名, 转发目标 URL）；ok=false 表示不转发。
 //
 // path 必须是「转义后」的形式（r.URL.EscapedPath()），与边缘版的 url.pathname 一致：
 // 若传入解码后的 r.URL.Path，路径里的 %3F / %23 拼进目标 URL 后会被再解析一次，
 // 变成查询串分隔符或片段
 func (c Config) resolveTarget(path, rawQuery string) (string, string, bool) {
+	if target, ok := c.exactTargets[path]; ok {
+		u := *target.url
+		u.RawQuery = rawQuery
+		return target.provider, u.String(), true
+	}
+
 	// 最长前缀优先
 	var prefix string
 	for p := range c.Mappings {
@@ -736,18 +863,50 @@ func (c Config) resolveTarget(path, rawQuery string) (string, string, bool) {
 			break
 		}
 	}
-	if targetPath == "" {
-		targetPath = "/"
-	}
-	if !strings.HasPrefix(targetPath, "/") {
-		targetPath = "/" + targetPath
-	}
+	targetPath = normalizeTargetPath(targetPath)
 
 	u := "https://" + m.TargetDomain + targetPath
 	if rawQuery != "" {
 		u += "?" + rawQuery
 	}
 	return strings.TrimPrefix(prefix, "/"), u, true
+}
+
+// resolveTargetURL 是 resolveTarget 的 URL 对象版本；精确路径直接复制预编译对象，
+// 动态路径才回退到字符串拼接和 url.Parse。
+func (c Config) resolveTargetURL(path, rawQuery string) (string, *url.URL, bool) {
+	if target, ok := c.exactTargets[path]; ok {
+		u := *target.url
+		u.RawQuery = rawQuery
+		return target.provider, &u, true
+	}
+	provider, target, ok := c.resolveTarget(path, rawQuery)
+	if !ok {
+		return "", nil, false
+	}
+	u, err := url.Parse(target)
+	if err != nil {
+		return "", nil, false
+	}
+	return provider, u, true
+}
+
+func (c Config) providerTargetURL(provider, rawQuery string) (*url.URL, bool) {
+	name := strings.TrimPrefix(provider, "/")
+	if base, ok := c.providerTargets[name]; ok {
+		u := *base
+		u.RawQuery = rawQuery
+		return &u, true
+	}
+	target, ok := c.providerTarget(provider, rawQuery)
+	if !ok {
+		return nil, false
+	}
+	u, err := url.Parse(target)
+	if err != nil {
+		return nil, false
+	}
+	return u, true
 }
 
 // isDoHRequest 判断请求是否确实是 DoH 协议流量
@@ -956,6 +1115,37 @@ func rewriteID(b []byte, id uint16) []byte {
 	return out
 }
 
+// rewriteCachedResponse 在一次复制中同时改写事务 ID 和递减 TTL，避免缓存命中路径
+// 先 decrementTTLs 再 rewriteID 的两次整报文复制。缓存条目在入缓存前已验证过 DNS 结构，
+// 这里的失败分支主要防御异常数据，失败时退回只改写 ID 的原始报文。
+func rewriteCachedResponse(b []byte, sec int, id uint16) []byte {
+	out := append([]byte(nil), b...)
+	out[0] = byte(id >> 8)
+	out[1] = byte(id)
+	start, count, ok := dnsSectionStart(out)
+	if !ok {
+		return rewriteID(b, id)
+	}
+	i := start
+	for c := 0; c < count; c++ {
+		ttlOff, typ, next, ok := rrNext(out, i)
+		if !ok || ttlOff+4 > len(out) {
+			return rewriteID(b, id)
+		}
+		if !isPseudoRR(typ) {
+			ttl := int(out[ttlOff])<<24 | int(out[ttlOff+1])<<16 | int(out[ttlOff+2])<<8 | int(out[ttlOff+3])
+			if ttl > sec {
+				ttl -= sec
+			} else {
+				ttl = 0
+			}
+			out[ttlOff], out[ttlOff+1], out[ttlOff+2], out[ttlOff+3] = byte(ttl>>24), byte(ttl>>16), byte(ttl>>8), byte(ttl)
+		}
+		i = next
+	}
+	return out
+}
+
 // ---------- LRU 应答缓存 ----------
 
 type cacheEntry struct {
@@ -1110,6 +1300,14 @@ var hopHeaders = []string{
 	"Te", "Trailer", "Transfer-Encoding", "Upgrade",
 }
 
+// upstreamRequestHopHeaders 在固定 hop-by-hop 列表之外，还包含由 Request 字段承载、
+// 不能复制到上游 Header 中的 Host/Content-Length，以及必须由 transport 重新协商的压缩头。
+var upstreamRequestHopHeaders = map[string]struct{}{
+	"Connection": {}, "Keep-Alive": {}, "Proxy-Authenticate": {}, "Proxy-Authorization": {},
+	"Te": {}, "Trailer": {}, "Transfer-Encoding": {}, "Upgrade": {},
+	"Host": {}, "Content-Length": {}, "Accept-Encoding": {},
+}
+
 type server struct {
 	cfg    Config
 	client *http.Client
@@ -1154,6 +1352,7 @@ func newServer(cfg Config) *server {
 	if cfg.WriteTimeoutSec <= 0 {
 		cfg.WriteTimeoutSec = 60
 	}
+	cfg.compileTargets()
 
 	// 传输层按 nginx 的连接复用思路调优：
 	//   MaxConnsPerHost 形成背压（多余的请求排队等空闲连接，而不是无限新建）
@@ -1207,9 +1406,10 @@ func (s *server) healthFor(name string) *providerHealth {
 	return h
 }
 
-// candidates 返回本次请求可尝试的上游顺序：首选 + 健康检查通过的转移链
-func (s *server) candidates(primary string) []string {
-	out := make([]string, 0, 1+len(s.cfg.Failover))
+// candidates 返回本次请求可尝试的上游顺序：首选 + 健康检查通过的转移链。
+// dst 由调用方提供小数组，常见故障转移链不再产生每次请求的切片分配。
+func (s *server) candidates(primary string, dst []string) []string {
+	out := dst[:0]
 	if s.healthFor(primary).allow() {
 		out = append(out, primary)
 	}
@@ -1302,6 +1502,95 @@ func (s *server) camo(w http.ResponseWriter) {
 	_, _ = io.WriteString(w, homepageHTML)
 }
 
+// newUpstreamRequest 绕过 http.NewRequest 的重复 URL 解析和 Header.Clone 的深拷贝。
+// Header value 切片只读共享；transport 只会增删 map 键，不会修改原切片。
+func newUpstreamRequest(ctx context.Context, method string, target *url.URL, src http.Header, body []byte) *http.Request {
+	req := &http.Request{
+		Method:        method,
+		URL:           target,
+		Header:        make(http.Header, len(src)),
+		Host:          target.Host,
+		ContentLength: int64(len(body)),
+	}
+	for k, vv := range src {
+		if _, skip := upstreamRequestHopHeaders[k]; skip {
+			continue
+		}
+		req.Header[k] = vv
+	}
+	if body != nil {
+		if len(body) == 0 {
+			req.Body = http.NoBody
+			req.GetBody = func() (io.ReadCloser, error) { return http.NoBody, nil }
+		} else {
+			req.Body = io.NopCloser(bytes.NewReader(body))
+			req.GetBody = func() (io.ReadCloser, error) {
+				return io.NopCloser(bytes.NewReader(body)), nil
+			}
+		}
+	}
+	return req.WithContext(ctx)
+}
+
+// roundTripUpstream 直接调用 Transport，绕过 http.Client 每次都会做的 Header 深拷贝。
+// 默认客户端的重定向与超时语义在这里保留：整个重定向链共享同一个 context deadline，
+// 最多跟随 10 次，跨主机时移除敏感头。
+func (s *server) roundTripUpstream(req *http.Request) (*http.Response, error) {
+	rt := s.client.Transport
+	if rt == nil {
+		rt = http.DefaultTransport
+	}
+	for redirects := 0; ; redirects++ {
+		resp, err := rt.RoundTrip(req)
+		if err != nil {
+			return nil, &url.Error{Op: req.Method, URL: req.URL.String(), Err: err}
+		}
+		if resp.StatusCode < 300 || resp.StatusCode > 399 {
+			return resp, nil
+		}
+		loc, err := resp.Location()
+		if err != nil {
+			resp.Body.Close()
+			return nil, &url.Error{Op: req.Method, URL: req.URL.String(), Err: err}
+		}
+		if loc == nil {
+			return resp, nil
+		}
+		if redirects == 9 {
+			resp.Body.Close()
+			return nil, errors.New("stopped after 10 redirects")
+		}
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxBodyBytes))
+		resp.Body.Close()
+
+		next := *req
+		next.URL = loc
+		next.Host = loc.Host
+		if (resp.StatusCode == http.StatusMovedPermanently || resp.StatusCode == http.StatusFound || resp.StatusCode == http.StatusSeeOther) &&
+			req.Method != http.MethodGet && req.Method != http.MethodHead {
+			next.Method = http.MethodGet
+			next.Body = nil
+			next.GetBody = nil
+			next.ContentLength = 0
+		} else if req.Body != nil {
+			if req.GetBody == nil {
+				return nil, errors.New("cannot redirect request with body")
+			}
+			body, err := req.GetBody()
+			if err != nil {
+				return nil, err
+			}
+			next.Body = body
+		}
+		if !strings.EqualFold(req.URL.Hostname(), loc.Hostname()) {
+			next.Header = req.Header.Clone()
+			next.Header.Del("Authorization")
+			next.Header.Del("Cookie")
+		}
+		req = &next
+	}
+}
+
 // ServeHTTP 处理顺序：在途上限 → 限速 → Host 白名单 → healthz/metrics → 目标解析 →
 // 读请求体 → 缓存命中即返回 → 上游候选链（熔断 + 故障转移）→ 存缓存 → 响应
 func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -1354,9 +1643,11 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	provider, target, ok := s.cfg.resolveTarget(path, r.URL.RawQuery)
+	routePath := path
+	provider, ok := s.cfg.resolveProvider(routePath)
 	if !ok && (path == "/" || path == "") && isDoHRequest(r) {
-		provider, target, ok = s.cfg.resolveTarget("/dns-query", r.URL.RawQuery)
+		routePath = "/dns-query"
+		provider, ok = s.cfg.resolveProvider(routePath)
 	}
 	if !ok {
 		s.camo(w)
@@ -1401,7 +1692,7 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if cacheKey != "" {
 		if e, hit := s.cache.get(cacheKey); hit {
 			elapsed := int(time.Since(e.fetchedAt).Seconds())
-			out := rewriteID(decrementTTLs(e.body, elapsed), query.id)
+			out := rewriteCachedResponse(e.body, elapsed, query.id)
 			s.writeViaHeaders(w, r, e.contentType)
 			w.Header().Set("X-Cache", "HIT")
 			w.WriteHeader(http.StatusOK)
@@ -1413,49 +1704,45 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	// 只有确实需要回源时才构造目标 URL；缓存命中不承担这部分分配。
+	_, targetURL, ok := s.cfg.resolveTargetURL(routePath, r.URL.RawQuery)
+	if !ok {
+		s.camo(w)
+		return
+	}
+
 	// 依次尝试：首选上游 → 故障转移链（熔断中的上游会被跳过）
 	var (
 		resp      *http.Response
-		usedURL   = target
+		usedURL   string
 		lastErr   error
+		err       error
 		gotStatus int
 		cacheable []byte
 		readBuf   []byte
 	)
-	for _, cand := range s.candidates(provider) {
-		attemptURL := target
+	if s.cfg.Verbose {
+		usedURL = targetURL.String()
+	}
+	var candidateBuf [8]string
+	for _, cand := range s.candidates(provider, candidateBuf[:0]) {
+		attemptURL := targetURL
 		if cand != provider {
-			u, ok2 := s.cfg.providerTarget(cand, r.URL.RawQuery)
-			if !ok2 {
+			u, ok := s.cfg.providerTargetURL(cand, r.URL.RawQuery)
+			if !ok {
 				continue
 			}
 			attemptURL = u
 		}
+		if s.cfg.Verbose {
+			usedURL = attemptURL.String()
+		}
 
-		var body io.Reader
-		if bodyBuf != nil {
-			body = bytes.NewReader(bodyBuf)
-		}
-		req, err := http.NewRequestWithContext(r.Context(), r.Method, attemptURL, body)
+		attemptCtx, cancel := context.WithTimeout(r.Context(), upstreamTimeout)
+		req := newUpstreamRequest(attemptCtx, r.Method, attemptURL, r.Header, bodyBuf)
+		resp, err = s.roundTripUpstream(req)
 		if err != nil {
-			lastErr = err
-			continue
-		}
-		req.Header = r.Header.Clone()
-		for _, h := range hopHeaders {
-			req.Header.Del(h)
-		}
-		req.Header.Del("Host")
-		req.Header.Del("Content-Length")
-		// Accept-Encoding 也不能透传：transport 只对「自己加的」gzip 做透明解压，
-		// 克隆客户端的会导致压缩应答原样进缓存，未带该头的客户端命中后拿到压缩体无法解析。
-		// 剥掉后由 transport 自行协商，缓存恒存 identity 字节（与边缘版语义一致）。
-		req.Header.Del("Accept-Encoding")
-		// 始终显式设置长度，避免 chunked 转发被部分 DoH 上游拒绝
-		req.ContentLength = int64(len(bodyBuf))
-
-		resp, err = s.client.Do(req)
-		if err != nil {
+			cancel()
 			// 请求上下文已结束，说明是客户端先断开（或本端超时关了连接）：这不是上游的故障。
 			// 记成失败的话，几个没耐心的客户端就能把整条候选链逐家熔断；
 			// 也没必要再转移——没有人会收到应答
@@ -1471,6 +1758,7 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if resp.StatusCode >= 500 || resp.StatusCode == http.StatusTooManyRequests {
 			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxBodyBytes))
 			resp.Body.Close()
+			cancel()
 			s.healthFor(cand).record(false)
 			lastErr = fmt.Errorf("%s 返回 %d", cand, resp.StatusCode)
 			gotStatus = resp.StatusCode
@@ -1478,6 +1766,7 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 		s.healthFor(cand).record(true)
+		defer cancel()
 
 		// 可缓存响应先整段读出（DoH 应答极小），顺便落缓存。
 		// 多读 1 字节用于检测截断：超出上限时不能只写截断体——客户端会按上游
@@ -1487,6 +1776,7 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			buf, readErr := io.ReadAll(io.LimitReader(resp.Body, maxBodyBytes+1))
 			if readErr != nil {
 				resp.Body.Close()
+				cancel()
 				if clientGone(r) {
 					return
 				}
@@ -1501,14 +1791,13 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				s.storeCache(query, cacheKey, cacheable, resp.Header.Get("Content-Type"))
 			}
 		}
-		usedURL = attemptURL
 		break
 	}
 
 	if resp == nil {
 		s.totalErr.Add(1)
 		if s.cfg.Verbose {
-			log.Printf("upstream failed: %s %s -> %v", r.Method, target, lastErr)
+			log.Printf("upstream failed: %s %s -> %v", r.Method, targetURL.String(), lastErr)
 		}
 		code := http.StatusBadGateway
 		if gotStatus != 0 {
