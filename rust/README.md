@@ -51,7 +51,8 @@ cargo build --release --locked --target x86_64-unknown-linux-gnu --manifest-path
 | `MAX_INFLIGHT` | 全局在途请求上限 | `512` |
 | `MAX_CONNS_PER_HOST` | 单上游并发连接上限 | `64` |
 | `MAX_RPS` | 固定一秒窗口限速 | `0` |
-| `READ_TIMEOUT_SEC` / `WRITE_TIMEOUT_SEC` | 兼容 Go 配置；当前主要由 HTTP 栈与上游 15 秒超时兜底 | `20` / `60` |
+| `READ_TIMEOUT_SEC` | 请求体读取超时 | `20` |
+| `WRITE_TIMEOUT_SEC` | 兼容 Go 配置；当前由 HTTP 栈与上游 15 秒超时兜底 | `60` |
 | `CACHE_MAX_TTL` | 单条缓存最长秒数，`0` 关闭 | `300` |
 | `CACHE_ENTRIES` | LRU 条目上限，另有 64MiB 总字节上限 | `10000` |
 | `CB_THRESHOLD` | 连续失败熔断阈值 | `5` |
