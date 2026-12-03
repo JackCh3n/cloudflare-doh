@@ -185,7 +185,7 @@ else
 	log "写入 ${SERVICE_FILE}"
 	cat > "$SERVICE_FILE" <<UNIT
 [Unit]
-Description=DoH path-forward proxy (Go, cloudflare-doh)
+Description=DoH path-forward proxy (Rust, cloudflare-doh)
 Documentation=https://github.com/${REPO}
 After=network-online.target
 Wants=network-online.target
@@ -211,7 +211,7 @@ UNIT
 	fi
 	cat >> "$SERVICE_FILE" <<'UNIT'
 
-# cgroup 硬护栏：Go 运行时失控也不拖垮整机
+# cgroup 硬护栏：即使运行时失控也不拖垮整机
 MemoryMax=768M
 MemoryHigh=640M
 CPUQuota=200%

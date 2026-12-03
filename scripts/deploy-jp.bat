@@ -2,8 +2,8 @@
 chcp 65001 >nul
 setlocal
 rem ============================================================
-rem  deploy-jp.bat - 交叉编译 Go 版并部署到自建服务器
-rem  前置：已安装 go、PuTTY（plink/pscp）
+rem  deploy-jp.bat - 交叉编译 Rust 版并部署到自建服务器
+rem  前置：已安装 rust/cargo、PuTTY（plink/pscp）
 rem  用法（服务器信息走环境变量，不写死在脚本里）：
 rem    set JP_HOST=你的服务器IP
 rem    set JP_PORT=SSH端口
@@ -41,16 +41,16 @@ set PSCP="C:\Program Files (x86)\PuTTY\pscp.exe"
 set PLINK="C:\Program Files (x86)\PuTTY\plink.exe"
 :havep
 
-cd /d "%~dp0..\server"
+cd /d "%~dp0.."
 
 echo [1/4] 交叉编译 linux/amd64 ...
-set GOOS=linux
-set GOARCH=amd64
-go build -trimpath -ldflags="-s -w" -o "%~dp0..\dist\doh-proxy" .
+if not exist "%~dp0..\dist" mkdir "%~dp0..\dist"
+cargo build --release --locked --target x86_64-unknown-linux-gnu --manifest-path "%~dp0..\rust\Cargo.toml"
 if errorlevel 1 (
     echo [error] 编译失败
     exit /b 1
 )
+copy /Y "%~dp0..\rust\target\x86_64-unknown-linux-gnu\release\doh-proxy" "%~dp0..\dist\doh-proxy" >nul
 
 echo [2/4] 上传二进制 ...
 %PSCP% -P %PORT% -pw %JP_SSH_PASS% -batch "%~dp0..\dist\doh-proxy" %JP_USER%@%HOST%:/tmp/doh-proxy

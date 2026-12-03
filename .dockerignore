@@ -1,4 +1,8 @@
-# 构建上下文只保留 server/（Go 源码），其余全部排除
+# 构建上下文只保留 Rust 源码、锁文件与伪装页，其余全部排除
 *
-!server/
+!rust/
+!rust/Cargo.toml
+!rust/Cargo.lock
+!rust/src/
+!index.html
 !Dockerfile

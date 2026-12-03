@@ -183,3 +183,6 @@ dist/
 
 # ZCode 本地工作区数据（记忆/缓存）
 .zcode/
+
+# Rust 构建产物
+/rust/target/
