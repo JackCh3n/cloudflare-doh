@@ -1,4 +1,4 @@
-# Cloudflare DoH 转发代理（Cloudflare / EdgeOne / 自建 Go 三端）
+# Cloudflare DoH 转发代理（Rust 自建主实现 / Cloudflare / EdgeOne）
 
 ![使用演示](https://i.imgur.com/hu6F10P.gif)
 
@@ -11,7 +11,7 @@
 | Cloudflare Workers | `_worker.js` | V8 Worker | 已验证 |
 | Cloudflare Pages | `_worker.js`（Pages 高级模式） | V8 Worker | 已验证（已降级为备选） |
 | 腾讯 EdgeOne Pages | `middleware.js`（边缘中间件） | V8 Edge Middleware | 已验证（2026-10-31 线上部署通过） |
-| 自建服务器 + EdgeOne 加速 | `server/main.go` | Go 1.22 单进程 | 已上线（源站直连实测 ~110ms） |
+| 自建服务器 + EdgeOne 加速 | `rust/src/main.rs` | Rust 单进程 | 主实现（Go 版保留为回退） |
 
 ## 功能特点
 
@@ -31,7 +31,17 @@ cloudflare-doh/
 ├── index.html            # 静态兜底页（内容与伪装 404 一致）
 ├── src/
 │   └── core.js           # 共享核心：默认映射、路径解析、代理转发、伪装 404
-├── server/               # Go 版实现（自建服务器 + EdgeOne 加速），见 server/README.md
+├── rust/                 # Rust 主实现（自建服务器 + EdgeOne 加速），见 rust/README.md
+│   ├── src/
+│   │   ├── main.rs       # 启动、HTTP/TLS 双监听、优雅退出
+│   │   ├── config.rs     # 环境变量、映射表与启动时路由编译
+│   │   ├── server.rs     # 请求处理、限流、缓存命中、指标
+│   │   ├── upstream.rs   # 连接池、上游熔断与故障转移
+│   │   ├── cache.rs      # 条目/字节双限 LRU
+│   │   └── dns.rs        # DNS 报文解析、缓存键与 TTL 改写
+│   ├── Cargo.toml
+│   └── README.md
+├── server/               # Go 优化版（回退实现），见 server/README.md
 │   ├── main.go           # 单文件服务：路由、转发、白名单、应答缓存、熔断转移、优雅退出
 │   ├── *_test.go         # 单元与回归测试（路由 / 缓存 / 熔断 / TLS / 配置）
 │   ├── go.mod
@@ -42,8 +52,10 @@ cloudflare-doh/
 │   ├── verify-camo-shots.mjs   # 伪装页截图验证：采集 + 解码 + 坐标/色值断言
 │   └── compare-camo-chrome.mjs # 伪装页 ↔ 本机 Chrome 真实错误页：布局 / 像素 / 多语言文案对照
 ├── scripts/
-│   ├── dev.bat           # 本地调试：杀旧进程 → 装依赖 → 启动 → 打开浏览器
+│   ├── dev.bat           # 本地调试 Worker：杀旧进程 → 装依赖 → 启动 → 打开浏览器
 │   ├── kill-dev.bat      # 结束占用 8787/8088/6699 的调试进程
+│   ├── dev-server.bat    # 编译并启动 Rust 自建服务器
+│   ├── kill-dev-server.bat # 结束 Rust 自建服务器占用端口
 │   ├── deploy-edgeone.bat# 一键部署到 EdgeOne Pages
 │   ├── deploy-jp.bat     # Windows 交叉编译 + 上传日本节点（plink/pscp）
 │   ├── deploy-linux.sh   # Linux 服务器一键部署（Releases/本地二进制 → systemd）
@@ -51,7 +63,7 @@ cloudflare-doh/
 │   ├── sync-camo.mjs     # 伪装页三处同步：index.html → src/core.js + server/main.go
 │   ├── pack-edgeone.mjs  # 生成手动上传目录 dist/edgeone（3 个文件）
 │   └── check-doh.mjs     # 线上自检：真实 DoH 查询并解析 A 记录
-├── Dockerfile            # Go 版容器镜像（多阶段构建，amd64/arm64）
+├── Dockerfile            # Rust 版容器镜像（多阶段构建，amd64/arm64）
 ├── .cnb.yml              # CNB（cnb.cool）构建配置：分支/tag 推送自动构建 Docker 制品
 ├── .github/
 │   └── workflows/
@@ -103,11 +115,11 @@ cloudflare-doh/
 
 结论：**Cloudflare Worker 是唯一六家上游全通的部署方式**（12/12，实测 1.0–3.1s，含 TLS 握手）。EdgeOne 侧三家都有短板：Quad9 全军覆没、Cloudflare 约一半成功率（且各站失败的域名还不一样）、Google / AdGuard 只在海外节点可用；只有 dnspod / alidns 在哪都稳。所以：**要全功能就用 Worker，EdgeOne 那套适合只跑国内上游的场景。**
 
-## 边缘版与 Go 版的能力对照
+## 边缘版与自建版的能力对照
 
 v1.5.0 起三端能力对齐，差异只剩运行时模型：
 
-| 能力 | Worker / EdgeOne（边缘） | Go 版（自建） |
+| 能力 | Worker / EdgeOne（边缘） | Rust 版（自建主实现） |
 | --- | --- | --- |
 | 路径转发 / 伪装 404 / 裸路径 DoH | ✅ | ✅ |
 | 进程内应答缓存（POST 也命中） | ✅ isolate 级，best-effort | ✅ 进程级，稳定（实测 215ms→5.5ms） |
@@ -119,7 +131,7 @@ v1.5.0 起三端能力对齐，差异只剩运行时模型：
 
 > **isolate 说明**：边缘函数的缓存与熔断计数存活于单个 isolate（同一节点通常复用一段时间，
 > 部署或闲置回收后重置），是 best-effort 而非承诺值；热门域名的命中率随流量与节点分布浮动，
-> `/metrics` 的数字也是单 isolate 口径。缓存键/报文改写/熔断阈值等语义与 Go 版逐条一致。
+> `/metrics` 的数字也是单 isolate 口径。缓存键/报文改写/熔断阈值等语义与 Rust 主实现逐条一致。
 
 ## 配置
 
@@ -315,15 +327,14 @@ dist/edgeone/
 - `POST /google|cloudflare|quad9|adguard/query-dns` → 504（约 3s），大陆边缘访问不到这四家
 - 证书未签发时该域名返回腾讯默认证书 `*.cdn.myqcloud.com`，TLS 校验会失败（DoH 客户端 / AdGuard Home 会因此报证书错误）
 
-### 四、自建服务器（Go 版）+ EdgeOne 加速
+### 四、自建服务器（Rust 主实现）+ EdgeOne 加速
 
-当边缘函数的上游连通性/时延不满足要求时，可以自己起一个 Go 服务，再用 EdgeOne 做前置加速。这是唯一不受「边缘节点出网限制」影响的方案——上游由你自己的服务器直连。
+当边缘函数的上游连通性/时延不满足要求时，可以自己起一个 Rust 服务，再用 EdgeOne 做前置加速。这是唯一不受「边缘节点出网限制」影响的方案——上游由你自己的服务器直连。
 
 ```bash
-cd server
-go test ./...
-GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o doh-proxy .
-# 上传 + systemd（详见 server/README.md）
+cargo test --manifest-path rust/Cargo.toml --locked
+cargo build --release --locked --manifest-path rust/Cargo.toml --bin doh-proxy
+# 上传 + systemd（详见 rust/README.md）
 ```
 
 已在腾讯云日本节点上线（下文以加速域名 `dohj.example.com`、源站 `203.0.113.10:8080` 为例，源站自签证书 10 年）。上海客户端实测（POST 真实查询）：
@@ -334,7 +345,7 @@ GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o doh-proxy .
 | `https://doh.example.com/cloudflare/query-dns`（Cloudflare Worker） | 8 次 0.63–2.17s，波动大 |
 | `https://203.0.113.10:8080/...`（直连源站，绕过 EdgeOne） | 约 0.27s，抖动 0.28–1.35s |
 
-EdgeOne 侧配置：源站 `203.0.113.10`、协议 **HTTPS**、端口 `8080`、回源 Host 同加速域名；源站用自签证书即可（EdgeOne 不校验源站证书）。注意若回源协议选 HTTPS 而源站没 TLS，会直接 525。完整步骤见 **[server/README.md](server/README.md)**。
+EdgeOne 侧配置：源站 `203.0.113.10`、协议 **HTTPS**、端口 `8080`、回源 Host 同加速域名；源站用自签证书即可（EdgeOne 不校验源站证书）。注意若回源协议选 HTTPS 而源站没 TLS，会直接 525。完整步骤见 **[rust/README.md](rust/README.md)**。
 
 一键部署脚本：`scripts\deploy-jp.bat`（Windows 侧交叉编译 + pscp 上传；需先 `set JP_HOST=... JP_PORT=... JP_SSH_PASS=...`）。
 
@@ -365,11 +376,11 @@ sudo ALLOWED_HOSTS=doh.example.com bash deploy-linux.sh
 
 | 产物 | 说明 |
 | --- | --- |
-| `doh-proxy-linux-amd64` / `doh-proxy-linux-arm64` | 静态编译（仅标准库），可直接运行 |
+| `doh-proxy-linux-amd64` / `doh-proxy-linux-arm64` | Rust 静态编译，可直接运行 |
 | `doh-proxy-windows-amd64.exe` | Windows 本地调试用 |
 | `SHA256SUMS` | 全部产物的 sha256 校验（`deploy-linux.sh` 会自动校验） |
 
-CI 还会先跑 `node test/smoke.mjs`（边缘版冒烟测试）与 `go vet && go test`，任一失败则不出产物。发布产物都编入了版本号：`./doh-proxy -version`、启动日志与 `/metrics` 的 `version` 字段都能看到；本地直接 `go build` 的是 `dev`。
+CI 还会先跑 `node test/smoke.mjs`（边缘版冒烟测试）、`cargo fmt --check`、`cargo test` 与 Go 回退版测试，任一失败则不出产物。发布产物都编入了版本号：`./doh-proxy -version`、启动日志与 `/metrics` 的 `version` 字段都能看到；本地直接 `cargo build` 的使用 `Cargo.toml` 版本。
 
 下载地址（`deploy-linux.sh` 默认来源）：
 
@@ -395,7 +406,7 @@ docker run -d --name doh-proxy -p 8443:8080 \
   --restart unless-stopped ghcr.io/jackch3n/cloudflare-doh:latest
 ```
 
-环境变量与 Go 版完全一致（`DOMAIN_MAPPINGS` / `ALLOWED_HOSTS` / `CACHE_TTL` / `MAX_INFLIGHT` ...，见 [server/README.md](server/README.md)）。注意：改 `LISTEN_ADDR` 时需同步覆盖容器健康检查（默认探测 `127.0.0.1:8080`）。
+环境变量与 Rust 主实现一致（`DOMAIN_MAPPINGS` / `ALLOWED_HOSTS` / `CACHE_TTL` / `MAX_INFLIGHT` ...，见 [rust/README.md](rust/README.md)）。注意：改 `LISTEN_ADDR` 时需同步覆盖容器健康检查（默认探测 `127.0.0.1:8080`）。
 
 ## 作为 AdGuard Home 上游使用
 
@@ -429,14 +440,18 @@ https://dohj.example.com/cloudflare/query-dns
 
 ```bash
 npm test          # 零依赖冒烟测试，覆盖映射解析/头部剥离/POST 透传/双平台入口/伪装页守卫
+npm run test:rust # Rust 主实现单元测试
+npm run build:rust # 构建 Rust release 二进制
 npm run test:camo # 伪装页截图验证：无头 Chrome/Edge 设备模拟拍四态，按坐标与色值断言（Node ≥ 22）
 npm run camo:chrome # 伪装页 ↔ 本机 Chrome 真实错误页对照：布局 60 种视口 + 7 张截图像素 + 12 种语言文案
-npm run camo:sync # 改了 index.html 后，把伪装页同步到 src/core.js 与 server/main.go
+npm run camo:sync # 改了 index.html 后，把伪装页同步到 src/core.js 与 Go 回退版；Rust 编译时直接 include_str!
 npm run dev       # Cloudflare 本地调试（wrangler dev，默认 8787）
-scripts\dev.bat   # Windows 一键调试（杀旧进程 → 装依赖 → 启动 → 打开浏览器）
+npm run dev:rust  # Rust 自建服务器本地调试（默认 :8080）
+scripts\dev-server.bat # Windows 一键编译/启动 Rust 服务并打开 healthz
+scripts\dev.bat   # Windows 一键调试 Worker（杀旧进程 → 装依赖 → 启动 → 打开浏览器）
 ```
 
-伪装页只改 `index.html`（唯一来源），改完执行 `npm run camo:sync`；冒烟测试会守住三处副本一致以及嵌入约束（不能出现反引号、`${`、反斜杠）。`npm run test:camo` 默认验证的是 `src/core.js` 里**求值后**的页面，也就是 Worker / EdgeOne 实际发出去的那一份；要验证运行中的 Go 代理或线上站点，带上 `--url`：`node test/verify-camo-shots.mjs --url https://doh.example.com/`。
+伪装页只改 `index.html`（唯一来源），改完执行 `npm run camo:sync`；冒烟测试会守住三处副本一致以及嵌入约束（不能出现反引号、`${`、反斜杠）。`npm run test:camo` 默认验证的是 `src/core.js` 里**求值后**的页面，也就是 Worker / EdgeOne 实际发出去的那一份；要验证运行中的 Rust 代理或线上站点，带上 `--url`：`node test/verify-camo-shots.mjs --url https://doh.example.com/`。
 
 伪装页是照着 Chrome 的 DNS 错误页做的，Chrome 改版之后它就会「变旧」。`npm run camo:chrome` 用本机安装的 Chrome / Edge 触发一个真实的错误页，与伪装页在**同一个地址**上逐项对照：60 种视口下的元素坐标与计算样式、7 张截图（浅 / 深色 × 桌面 / 手机、125% 缩放、高对比度）逐像素、抽样 12 种界面语言的文案。有差异时列出差在哪个视口、哪个元素、哪个属性，并把两侧截图存到系统临时目录供肉眼比对（退出码 1）；全程约一分钟。Chrome 升级后跑一次，就知道伪装页哪里要跟着改；`--languages all` 检查伪装页收录的全部语言。前提是所在网络对不存在的域名返回「不存在」——被解析劫持或浏览器走代理时真实错误页触发不了，脚本会说明原因后退出。
 

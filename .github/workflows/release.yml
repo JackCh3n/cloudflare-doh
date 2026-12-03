@@ -2,7 +2,7 @@ name: Release
 
 # 发布模型：版本号驱动（版本号来自 package.json，只在发布时变更）
 #   push 到 main → 读取 package.json 版本：
-#     - 该版本的 tag 尚不存在 → 自动打 tag vX.Y.Z → 发 Releases（二进制 + SHA256SUMS）
+#     - 该版本的 tag 尚不存在 → 自动打 tag vX.Y.Z → 发 Releases（Rust 二进制 + SHA256SUMS）
 #                               + 推 GHCR 镜像 :X.Y.Z / :X.Y / :latest / :edge
 #     - 该版本已发过（纯文档提交等）→ 只跑 test/编译验证 + 更新 :edge 镜像，不重复发版
 #   手动 push 的 v* tag → 同样走完整发布（与自动打 tag 路径一致）
@@ -13,14 +13,10 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write # 创建 tag / Release
-  packages: write # 推送 GHCR
-
-env:
-  GO_VERSION: '1.22'
+  contents: write
+  packages: write
 
 jobs:
-  # 决定本次是否发版：解析 package.json 版本，判断对应 tag 是否已存在
   version:
     runs-on: ubuntu-latest
     outputs:
@@ -37,7 +33,6 @@ jobs:
         run: |
           set -euo pipefail
           if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
-            # 手动打的 tag：直接以 tag 为准
             TAG="${GITHUB_REF#refs/tags/}"
             VERSION="${TAG#v}"
             RELEASE=true
@@ -45,7 +40,6 @@ jobs:
             VERSION="$(node -p "require('./package.json').version")"
             TAG="v${VERSION}"
             if git rev-parse -q --verify "refs/tags/${TAG}" >/dev/null; then
-              echo "tag ${TAG} 已存在，本次不发版（只做验证 + edge 镜像）"
               RELEASE=false
             else
               RELEASE=true
@@ -68,48 +62,66 @@ jobs:
         run: node test/smoke.mjs
       - uses: actions/setup-go@v5
         with:
-          go-version: ${{ env.GO_VERSION }}
-      - name: go vet & test
+          go-version: '1.22'
+      - name: go vet & test (fallback implementation)
         working-directory: server
         run: |
           go vet ./...
           go test ./...
+      - uses: dtolnay/rust-toolchain@stable
+      - name: cargo fmt & test
+        run: |
+          cargo fmt --manifest-path rust/Cargo.toml -- --check
+          cargo test --manifest-path rust/Cargo.toml --locked
 
   binaries:
     needs: [version, test]
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.os }}
     strategy:
       matrix:
         include:
-          - goos: linux
+          - os: ubuntu-latest
+            goos: linux
             goarch: amd64
-          - goos: linux
+            target: x86_64-unknown-linux-gnu
+            ext: ''
+          - os: ubuntu-latest
+            goos: linux
             goarch: arm64
-          - goos: windows
+            target: aarch64-unknown-linux-gnu
+            ext: ''
+          - os: windows-latest
+            goos: windows
             goarch: amd64
+            target: x86_64-pc-windows-msvc
             ext: .exe
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: dtolnay/rust-toolchain@stable
         with:
-          go-version: ${{ env.GO_VERSION }}
-      - name: Build
-        working-directory: server
+          targets: ${{ matrix.target }}
+      - name: Install arm64 Linux linker
+        if: matrix.goarch == 'arm64'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc-aarch64-linux-gnu
+          echo "CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc" >> "$GITHUB_ENV"
+      - name: Build Rust binary
         env:
-          GOOS: ${{ matrix.goos }}
-          GOARCH: ${{ matrix.goarch }}
-          # 把版本号编进二进制：doh-proxy -version、启动日志与 /metrics 都会报出来
           VERSION: ${{ needs.version.outputs.version }}
         run: |
-          mkdir -p ../dist/release
-          go build -trimpath -ldflags="-s -w -X main.version=${VERSION}" \
-            -o "../dist/release/doh-proxy-${GOOS}-${GOARCH}${{ matrix.ext }}" .
+          cargo build --release --locked --target ${{ matrix.target }} --manifest-path rust/Cargo.toml --bin doh-proxy
+          mkdir -p dist/release
+          if [ "${{ matrix.ext }}" = ".exe" ]; then
+            cp "rust/target/${{ matrix.target }}/release/doh-proxy.exe" "dist/release/doh-proxy-${{ matrix.goos }}-${{ matrix.goarch }}.exe"
+          else
+            cp "rust/target/${{ matrix.target }}/release/doh-proxy" "dist/release/doh-proxy-${{ matrix.goos }}-${{ matrix.goarch }}"
+          fi
       - uses: actions/upload-artifact@v4
         with:
           name: doh-proxy-${{ matrix.goos }}-${{ matrix.goarch }}
           path: dist/release/*
 
-  # 版本有变化即发版：自动打 tag（分支触发时）+ 创建 Release
   release:
     needs: [version, binaries]
     if: needs.version.outputs.release == 'true'
@@ -119,8 +131,6 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           path: dist/release
-          # 只取二进制产物：不加 pattern 会把 docker buildx 的 gha 缓存产物
-          # （JackCh3n~...~*.dockerbuild）一起下载，导致解压失败
           pattern: doh-proxy-*
           merge-multiple: true
       - name: Generate SHA256SUMS
@@ -158,7 +168,6 @@ jobs:
         uses: docker/metadata-action@v5
         with:
           images: ghcr.io/${{ github.repository }}
-          # 发版时：X.Y.Z / X.Y / latest；始终：edge（main）/ sha
           tags: |
             type=raw,value=${{ needs.version.outputs.version }},enable=${{ needs.version.outputs.release == 'true' }}
             type=raw,value=${{ needs.version.outputs.minor }},enable=${{ needs.version.outputs.release == 'true' }}
@@ -170,6 +179,7 @@ jobs:
         with:
           context: .
           platforms: linux/amd64,linux/arm64
+          build-args: VERSION=${{ needs.version.outputs.version }}
           push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}

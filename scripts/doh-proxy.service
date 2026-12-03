@@ -1,5 +1,5 @@
 [Unit]
-Description=DoH path-forward proxy (Go, cloudflare-doh)
+Description=DoH path-forward proxy (Rust, cloudflare-doh)
 Documentation=https://github.com/JackCh3n/cloudflare-doh
 After=network-online.target
 Wants=network-online.target
@@ -35,7 +35,7 @@ Environment=CB_THRESHOLD=5          # 连续 5 次失败熔断
 Environment=CB_COOLDOWN_SEC=30      # 熔断冷却 30s，之后恢复尝试（上游 5xx / 429 或连接失败都计失败）
 Environment=FAILOVER_CHAIN=cloudflare,google,adguard
 
-# cgroup 硬护栏：即使 Go 运行时失控也不会拖垮整机
+# cgroup 硬护栏：即使运行时失控也不会拖垮整机
 MemoryMax=768M
 MemoryHigh=640M
 CPUQuota=200%
