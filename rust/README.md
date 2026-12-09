@@ -48,6 +48,7 @@ cargo build --release --locked --target x86_64-unknown-linux-gnu --manifest-path
 | `DEFAULT_UPSTREAM` | 裸路径默认上游 | `cloudflare` |
 | `CACHE_TTL` | GET 应答的 `Cache-Control: max-age` | `0` |
 | `HEALTH_PATH` / `METRICS_PATH` | 健康检查与指标路径 | 空 |
+| `NODE_NAME` | 节点标识（如 `jp` / `kr`），用于多源站区分 | 空 |
 | `MAX_INFLIGHT` | 全局在途请求上限 | `512` |
 | `MAX_CONNS_PER_HOST` | 单上游并发连接上限 | `64` |
 | `MAX_RPS` | 固定一秒窗口限速 | `0` |
@@ -58,10 +59,13 @@ cargo build --release --locked --target x86_64-unknown-linux-gnu --manifest-path
 | `CB_THRESHOLD` | 连续失败熔断阈值 | `5` |
 | `CB_COOLDOWN_SEC` | 熔断冷却秒数 | `30` |
 | `FAILOVER_CHAIN` | 故障转移顺序 | `cloudflare,google,adguard` |
-| `UPSTREAM_CA_FILE` | 额外信任的 PEM CA，供私有上游/测试使用 | 空 |
+| `UPSTREAM_CA_FILE` | 额外信任的 PEM CA，供私有上游/测试使用；bundle 内全部证书都会加入信任库 | 空 |
+| `UPSTREAM_ALLOW_PRIVATE_REDIRECTS` | 仅测试使用：允许 HTTPS 重定向到私有地址（本地 mock）；生产必须保持关闭 | 关闭 |
 | `VERBOSE` | `1` 时输出每请求日志 | 关闭 |
 
 `MEM_LIMIT_MB` 为兼容 Go 配置保留；Rust 版建议通过 systemd cgroup 的 `MemoryMax` / `MemoryHigh` 实施硬/软内存护栏。
+
+`/healthz` 返回 `ok <version>`；设置 `NODE_NAME` 后返回 `ok <version> node=<name>`，所有响应带 `X-Node: <name>`，`/metrics` 也会包含 `node` 字段。上游重定向默认只跟随 HTTPS 公网地址，禁止降级到明文或访问内网、本机、链路本地与元数据地址；`UPSTREAM_ALLOW_PRIVATE_REDIRECTS` 只应出现在测试环境。
 
 ## 测试
 

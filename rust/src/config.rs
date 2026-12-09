@@ -52,6 +52,8 @@ pub struct Config {
     pub verbose: bool,
     pub health_path: String,
     pub metrics_path: String,
+    /// 节点标识（多源站部署时用于区分，如 jp / kr）
+    pub node_name: String,
     pub max_in_flight: usize,
     pub max_conns_per_host: usize,
     pub max_rps: usize,
@@ -80,6 +82,7 @@ impl Default for Config {
             verbose: false,
             health_path: String::new(),
             metrics_path: String::new(),
+            node_name: String::new(),
             max_in_flight: 512,
             max_conns_per_host: 64,
             max_rps: 0,
@@ -146,6 +149,7 @@ impl Config {
         config.verbose = value("VERBOSE") == "1";
         config.health_path = value("HEALTH_PATH").trim().to_owned();
         config.metrics_path = value("METRICS_PATH").trim().to_owned();
+        config.node_name = value("NODE_NAME").trim().to_owned();
         config.max_in_flight = env_unsigned(&value("MAX_INFLIGHT"), 512, 512);
         config.max_conns_per_host = env_unsigned(&value("MAX_CONNS_PER_HOST"), 64, 64);
         config.max_rps = env_unsigned(&value("MAX_RPS"), 0, 0);
@@ -703,6 +707,7 @@ mod tests {
             ("VERBOSE", "1"),
             ("HEALTH_PATH", " /healthz "),
             ("METRICS_PATH", " /metrics "),
+            ("NODE_NAME", " jp "),
             ("MAX_INFLIGHT", "-1"),
             ("MAX_CONNS_PER_HOST", "bad"),
             ("MAX_RPS", "0"),
@@ -719,6 +724,7 @@ mod tests {
         assert!(config.verbose);
         assert_eq!(config.health_path, "/healthz");
         assert_eq!(config.metrics_path, "/metrics");
+        assert_eq!(config.node_name, "jp");
         assert_eq!(config.max_in_flight, 512);
         assert_eq!(config.max_conns_per_host, 64);
         assert_eq!(config.max_rps, 0);

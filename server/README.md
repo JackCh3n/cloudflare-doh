@@ -62,6 +62,8 @@ AdGuard Home 的 DoH 上游只接受 `https://`，所以想让 AGH 用它，必�
 | `FAILOVER_CHAIN` | 首选上游不可用时按序尝试的其它上游（重复项自动去重；基于 `DOMAIN_MAPPINGS` 覆盖后的映射表解析，可直接写自定义映射里的上游名） | `cloudflare,google,adguard` |
 | `VERBOSE` | `1` 时打印每条请求 | 关闭 |
 
+`/healthz` 返回纯文本 `ok <version>`（版本由构建时 `-ldflags "-X main.version=..."` 注入）；`/metrics` 的 JSON 也包含 `version` 字段。
+
 ## 高并发防护（对标 nginx）
 
 | nginx 概念 | 本服务对应实现 |

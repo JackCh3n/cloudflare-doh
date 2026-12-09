@@ -99,8 +99,28 @@ impl AppState {
     }
 }
 
+async fn node_header(
+    State(state): State<Arc<AppState>>,
+    request: Request<Body>,
+    next: axum::middleware::Next,
+) -> Response {
+    let mut response = next.run(request).await;
+    if !state.config.node_name.is_empty() {
+        if let Ok(value) = axum::http::HeaderValue::from_str(&state.config.node_name) {
+            response.headers_mut().insert("x-node", value);
+        }
+    }
+    response
+}
+
 pub fn router(state: Arc<AppState>) -> axum::Router {
-    axum::Router::new().fallback(handle).with_state(state)
+    axum::Router::new()
+        .fallback(handle)
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            node_header,
+        ))
+        .with_state(state)
 }
 
 fn plain_error(status: StatusCode, message: &str, retry_after: &str) -> Response {
@@ -195,6 +215,7 @@ async fn metrics(state: &AppState) -> Response {
         .collect();
     let mut value = json!({
         "version": crate::version(),
+        "node": state.config.node_name,
         "in_flight": state.in_flight_num.load(Ordering::Relaxed),
         "total_requests": state.total_requests.load(Ordering::Relaxed),
         "upstream_errors": state.upstream_errors.load(Ordering::Relaxed),
@@ -236,22 +257,38 @@ async fn handle(State(state): State<Arc<AppState>>, request: Request<Body>) -> R
     }
 
     let (parts, body) = request.into_parts();
-    let host = parts
+    // HTTP/2 没有 Host 头，主机名只在 :authority 里；只读 HOST 会让
+    // 配了 ALLOWED_HOSTS 的 HTTP/2 请求全部落到伪装 404
+    let host_header = parts
         .headers
         .get(header::HOST)
         .and_then(|value| value.to_str().ok())
+        .map(str::to_owned);
+    let host = host_header
+        .or_else(|| {
+            parts
+                .uri
+                .authority()
+                .map(|authority| authority.as_str().to_owned())
+        })
         .unwrap_or_default();
-    if !state.config.host_allowed(host) {
+    if !state.config.host_allowed(&host) {
         return camouflage();
     }
 
     let path = parts.uri.path();
     if !state.config.health_path.is_empty() && path == state.config.health_path {
+        // 带上构建版本与节点名：多源站部署时能直接看出是哪台机器应答
+        let mut body = format!("ok {}", crate::version());
+        if !state.config.node_name.is_empty() {
+            body.push_str(" node=");
+            body.push_str(&state.config.node_name);
+        }
         return Response::builder()
             .status(StatusCode::OK)
             .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
             .header(header::CACHE_CONTROL, "no-store")
-            .body(Body::from("ok"))
+            .body(Body::from(body))
             .unwrap();
     }
     if !state.config.metrics_path.is_empty() && path == state.config.metrics_path {
@@ -382,27 +419,35 @@ async fn handle(State(state): State<Arc<AppState>>, request: Request<Body>) -> R
                         query,
                         &response.body,
                         &content_type,
-                        state.config.cache_max_ttl as u32,
+                        state.config.cache_max_ttl.min(u32::MAX as u64) as u32,
                     )
                 });
-                if let Some(cache) = &state.cache {
-                    if let (Some(key), Some(ttl)) = (key.as_ref(), ttl.take()) {
-                        cache.put(
-                            key.clone(),
-                            CacheEntry {
-                                body: response.body.to_vec(),
-                                content_type: content_type.clone(),
-                                fetched_at: Instant::now(),
-                                ttl,
-                            },
-                        );
+                // 只缓存正常应答；错误响应即使带了可解析的 DNS 体也不能当 200 回放
+                if response.status == StatusCode::OK {
+                    if let Some(cache) = &state.cache {
+                        if let (Some(key), Some(ttl)) = (key.as_ref(), ttl.take()) {
+                            cache.put(
+                                key.clone(),
+                                CacheEntry {
+                                    body: response.body.to_vec(),
+                                    content_type: content_type.clone(),
+                                    fetched_at: Instant::now(),
+                                    ttl,
+                                },
+                            );
+                        }
                     }
                 }
                 let (cache_control, vary) =
                     state.config.cache_control(parts.method.as_str(), &accept);
                 let mut builder = Response::builder().status(response.status);
                 for (name, value) in &response.headers {
-                    if RESPONSE_HOP_HEADERS.contains(&name.as_str()) {
+                    // cache-control / vary 由 apply_common_headers 统一设置：
+                    // 上游自己也带了 max-age 时直接追加会出现重复头
+                    if RESPONSE_HOP_HEADERS.contains(&name.as_str())
+                        || *name == header::CACHE_CONTROL
+                        || *name == header::VARY
+                    {
                         continue;
                     }
                     builder = builder.header(name, value);

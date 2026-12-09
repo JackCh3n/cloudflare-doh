@@ -291,7 +291,7 @@ func TestHealthPath(t *testing.T) {
 	s := testServer(Config{Mappings: defaultMappings, HealthPath: "/healthz"}, &stubTransport{})
 	w := httptest.NewRecorder()
 	s.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "https://doh.example.com/healthz", nil))
-	if w.Code != 200 || w.Body.String() != "ok" {
+	if w.Code != 200 || w.Body.String() != "ok "+version {
 		t.Fatalf("健康检查异常：code=%d body=%q", w.Code, w.Body.String())
 	}
 }

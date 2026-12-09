@@ -1,6 +1,7 @@
 use std::{
     borrow::Cow,
     collections::HashMap,
+    net::IpAddr,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -102,6 +103,8 @@ pub struct Upstream {
     limiters: Arc<HashMap<String, Arc<Semaphore>>>,
     dynamic_limiters: Mutex<HashMap<String, Arc<Semaphore>>>,
     max_conns_per_host: usize,
+    /// 仅测试使用：允许 HTTPS 重定向到私有地址（本地 mock），生产环境必须为 false
+    allow_private_redirects: bool,
 }
 
 impl Upstream {
@@ -119,14 +122,19 @@ impl Upstream {
         if let Ok(path) = std::env::var("UPSTREAM_CA_FILE") {
             let pem = std::fs::read(&path)
                 .with_context(|| format!("读取 UPSTREAM_CA_FILE 失败: {path}"))?;
-            let cert = reqwest::Certificate::from_pem_bundle(&pem)
-                .context("UPSTREAM_CA_FILE 不是有效 PEM 证书")?
-                .into_iter()
-                .next()
-                .context("UPSTREAM_CA_FILE 中没有证书")?;
-            builder = builder.add_root_certificate(cert);
+            let certs = reqwest::Certificate::from_pem_bundle(&pem)
+                .context("UPSTREAM_CA_FILE 不是有效 PEM 证书")?;
+            if certs.is_empty() {
+                anyhow::bail!("UPSTREAM_CA_FILE 中没有证书");
+            }
+            // PEM bundle 可能包含多张 CA；全部加入信任库，不能只取第一张
+            for cert in certs {
+                builder = builder.add_root_certificate(cert);
+            }
         }
         let client = builder.build()?;
+        let allow_private_redirects =
+            std::env::var("UPSTREAM_ALLOW_PRIVATE_REDIRECTS").as_deref() == Ok("1");
         let max_conns_per_host = config.max_conns_per_host.max(1);
         let mut health = HashMap::new();
         let mut limiters = HashMap::new();
@@ -151,6 +159,7 @@ impl Upstream {
             limiters: Arc::new(limiters),
             dynamic_limiters: Mutex::new(HashMap::new()),
             max_conns_per_host,
+            allow_private_redirects,
         })
     }
 
@@ -282,6 +291,7 @@ impl Upstream {
                     }
                     let location = location.to_str().context("上游 Location 不是合法文本")?;
                     let next = target.join(location).context("上游 Location 解析失败")?;
+                    validate_redirect(&next, self.allow_private_redirects).await?;
                     let mut drained = 0usize;
                     while let Some(chunk) = response.chunk().await? {
                         drained += chunk.len();
@@ -318,6 +328,65 @@ impl Upstream {
             });
         }
         unreachable!("redirect loop always returns or continues")
+    }
+}
+
+/// 重定向只允许 HTTPS 公网地址，防止上游把代理引导到内网、本机或明文服务。
+/// 这里解析一次做校验，reqwest 建连时会再解析，无法完全消除 DNS rebinding 窗口；
+/// 初始上游来自受信任配置，风险主要在不可信重定向。
+async fn validate_redirect(target: &Url, allow_private: bool) -> Result<()> {
+    if target.scheme() != "https" {
+        anyhow::bail!("上游重定向到非 HTTPS 地址，已阻止");
+    }
+    if !target.username().is_empty() || target.password().is_some() {
+        anyhow::bail!("上游重定向地址包含用户信息，已阻止");
+    }
+    if allow_private {
+        return Ok(());
+    }
+    let host = target.host_str().context("上游重定向缺少主机名")?;
+    let port = target.port_or_known_default().unwrap_or(443);
+    let addrs = tokio::net::lookup_host((host, port))
+        .await
+        .with_context(|| format!("解析上游重定向主机失败: {host}"))?;
+    let mut found = false;
+    for addr in addrs {
+        found = true;
+        if !is_public_ip(addr.ip()) {
+            anyhow::bail!("上游重定向到非公网地址，已阻止: {addr}");
+        }
+    }
+    if !found {
+        anyhow::bail!("上游重定向主机没有解析结果");
+    }
+    Ok(())
+}
+
+fn is_public_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let octets = v4.octets();
+            !(v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_unspecified()
+                || v4.is_multicast()
+                || v4.is_broadcast()
+                || v4.is_documentation()
+                || (octets[0] == 100 && (octets[1] & 0xc0) == 0x40))
+        }
+        IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return is_public_ip(IpAddr::V4(v4));
+            }
+            let segments = v6.segments();
+            !(v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || (segments[0] & 0xffc0) == 0xfe80
+                || (segments[0] & 0xfe00) == 0xfc00
+                || (segments[0] == 0x2001 && segments[1] == 0x0db8))
+        }
     }
 }
 
@@ -378,41 +447,32 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn follows_redirect_without_reqwest_redirect_layer() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        use tokio::net::TcpListener;
-
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let server = tokio::spawn(async move {
-            for index in 0..2 {
-                let (mut socket, _) = listener.accept().await.unwrap();
-                let mut request = Vec::new();
-                let mut chunk = [0u8; 1024];
-                while !request.windows(4).any(|window| window == b"\r\n\r\n") {
-                    let read = socket.read(&mut chunk).await.unwrap();
-                    if read == 0 {
-                        break;
-                    }
-                    request.extend_from_slice(&chunk[..read]);
-                }
-                let response = if index == 0 {
-                    "HTTP/1.1 302 Found\r\nLocation: /next\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-                } else {
-                    "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"
-                };
-                socket.write_all(response.as_bytes()).await.unwrap();
-            }
-        });
-
-        let upstream = Upstream::new(&Config::default()).unwrap();
-        let target = Url::parse(&format!("http://{addr}/start")).unwrap();
-        let response = upstream
-            .send(&Method::GET, target, &HeaderMap::new(), None, 1024)
-            .await
-            .unwrap();
-        assert_eq!(response.status, StatusCode::OK);
-        assert_eq!(&response.body[..], b"ok");
-        server.await.unwrap();
+    async fn redirect_validation_blocks_non_public_targets() {
+        for raw in [
+            "http://example.com/next",
+            "https://127.0.0.1/next",
+            "https://10.0.0.1/next",
+            "https://169.254.169.254/latest/meta-data",
+            "https://[::1]/next",
+            "https://[fc00::1]/next",
+        ] {
+            assert!(
+                validate_redirect(&Url::parse(raw).unwrap(), false)
+                    .await
+                    .is_err(),
+                "{raw}"
+            );
+        }
+        // 测试开关只用于本地 mock：仍禁止明文降级，但允许 HTTPS 回环
+        assert!(
+            validate_redirect(&Url::parse("https://127.0.0.1/next").unwrap(), true)
+                .await
+                .is_ok()
+        );
+        assert!(
+            validate_redirect(&Url::parse("http://127.0.0.1/next").unwrap(), true)
+                .await
+                .is_err()
+        );
     }
 }

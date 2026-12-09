@@ -1634,7 +1634,8 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if s.cfg.HealthPath != "" && path == s.cfg.HealthPath {
 		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 		w.Header().Set("Cache-Control", "no-store")
-		_, _ = io.WriteString(w, "ok")
+		// 带上构建版本，部署后一眼能看出线上跑的是哪个构建（version 由 -ldflags 注入）
+		_, _ = io.WriteString(w, "ok "+version)
 		return
 	}
 

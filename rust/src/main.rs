@@ -8,7 +8,6 @@ use std::{net::SocketAddr, path::PathBuf, time::Duration};
 
 use anyhow::{bail, Context, Result};
 use axum_server::{Handle, Server};
-use tokio::signal;
 
 use crate::{config::Config, server::router};
 
@@ -71,6 +70,26 @@ struct Options {
     show_version: bool,
 }
 
+/// 等待退出信号：SIGTERM（systemd stop/restart）或 Ctrl-C。
+/// 只监听 Ctrl-C 时，systemd 停止服务会直接 SIGTERM 杀掉进程，在途请求被截断。
+async fn wait_for_shutdown() -> Result<()> {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        let mut terminate = signal(SignalKind::terminate())?;
+        tokio::select! {
+            result = tokio::signal::ctrl_c() => result?,
+            _ = terminate.recv() => {}
+        }
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        tokio::signal::ctrl_c().await?;
+        Ok(())
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let _ = rustls::crypto::ring::default_provider().install_default();
@@ -102,7 +121,7 @@ async fn main() -> Result<()> {
         Some(parse_listen(&options.tls_listen)?)
     };
 
-    let mut tasks = Vec::new();
+    let mut tasks = tokio::task::JoinSet::new();
     let mut handles = Vec::new();
     if let (Some(cert), Some(key)) = (cert, key) {
         if let Some(tls_listen) = tls_listen {
@@ -111,7 +130,7 @@ async fn main() -> Result<()> {
                 .handle(http_handle.clone())
                 .serve(app.clone().into_make_service());
             handles.push(http_handle);
-            tasks.push(tokio::spawn(http_server));
+            tasks.spawn(http_server);
 
             let tls_handle = Handle::new();
             let tls_config = axum_server::tls_rustls::RustlsConfig::from_pem_file(cert, key)
@@ -121,7 +140,7 @@ async fn main() -> Result<()> {
                 .handle(tls_handle.clone())
                 .serve(app.into_make_service());
             handles.push(tls_handle);
-            tasks.push(tokio::spawn(tls_server));
+            tasks.spawn(tls_server);
             tracing::info!(http = %listen, https = %tls_listen, "doh-proxy 启动");
         } else {
             let tls_handle = Handle::new();
@@ -132,7 +151,7 @@ async fn main() -> Result<()> {
                 .handle(tls_handle.clone())
                 .serve(app.into_make_service());
             handles.push(tls_handle);
-            tasks.push(tokio::spawn(tls_server));
+            tasks.spawn(tls_server);
             tracing::info!(https = %listen, "doh-proxy 启动");
         }
     } else if tls_listen.is_some() {
@@ -143,19 +162,25 @@ async fn main() -> Result<()> {
             .handle(handle.clone())
             .serve(app.into_make_service());
         handles.push(handle);
-        tasks.push(tokio::spawn(server));
+        tasks.spawn(server);
         tracing::info!(http = %listen, "doh-proxy 启动");
     }
 
     tokio::select! {
-        result = signal::ctrl_c() => {
-            result.context("监听 Ctrl-C 失败")?;
+        result = wait_for_shutdown() => {
+            result?;
             tracing::info!("收到退出信号");
         }
         result = async {
-            for task in &mut tasks {
-                if let Ok(Err(error)) = task.await {
-                    return Err(anyhow::anyhow!("服务器任务失败: {error}"));
+            while let Some(result) = tasks.join_next().await {
+                match result {
+                    Ok(Ok(())) => {}
+                    Ok(Err(error)) => {
+                        return Err(anyhow::anyhow!("服务器任务失败: {error}"));
+                    }
+                    Err(error) => {
+                        return Err(anyhow::anyhow!("服务器任务异常: {error}"));
+                    }
                 }
             }
             Ok::<(), anyhow::Error>(())
@@ -164,10 +189,13 @@ async fn main() -> Result<()> {
         }
     }
     for handle in &handles {
-        handle.shutdown();
+        // shutdown() 是硬关闭，会截断在途请求；graceful_shutdown 先停止接收新连接再排空
+        handle.graceful_shutdown(None);
     }
-    for task in tasks {
-        let _ = task.await;
+    while let Some(result) = tasks.join_next().await {
+        if let Ok(Err(error)) = result {
+            tracing::error!(%error, "服务器任务退出异常");
+        }
     }
     // 给连接排空留出短暂窗口，避免优雅退出时立即截断在途响应。
     tokio::time::sleep(Duration::from_millis(100)).await;

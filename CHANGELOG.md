@@ -17,6 +17,8 @@
 - 新增 Rust 自建服务器主实现（`rust/`）：路由、GET/POST、LRU 缓存、熔断/故障转移、在途/连接/限速护栏、TLS 双监听、metrics、伪装页与手动重定向；Go 优化版保留为 `perf/go-optimized` 回退分支
 - Docker、Release、CNB 与部署脚本默认构建 Rust 二进制；Go 测试继续作为回退实现回归守卫
 - 108 直连 A/B：Rust 缓存命中约 8.7–9.7 万 QPS，比 Go 高约 22–33%；回源 mock 路径仍慢约 5–19%，后续优先优化 Rust 上游请求链路
+- Rust 新增 `NODE_NAME`：`/healthz` 返回 `ok <version> node=<name>`，所有响应带 `X-Node`，`/metrics` 包含 `node`，便于多源站部署区分节点
+- Go 版 `/healthz` 现在返回 `ok <version>`，版本由构建时注入
 
 ### 修复
 
@@ -41,6 +43,15 @@
 - 边缘版：语言选择大小写敏感，`en-GB` / `pt-PT` 这类带大写的条目精确匹配永远命不中
 - 边缘版：熔断关闭（`CB_THRESHOLD=0`）时 `/metrics` 的 `providers` 恒显示不健康；修正为健康
 - 自检脚本 `npm run check:doh`：上游用 200 返回门户 / 错误页、JSON 等非 DNS 内容时解析越界崩溃，后面的上游不再检查；响应中途断开时脚本永久挂起。现在逐字段做越界检查并监听连接中断，每种情况都给出明确的失败结论
+- Rust：配置 `ALLOWED_HOSTS` 时 HTTP/2 请求因只读 `Host` 头而全部落到伪装 404；现在回退读取 `:authority`
+- Rust：转发上游应答时重复追加 `Cache-Control` / `Vary`；现在由代理策略统一设置，避免出现多个 `Cache-Control`
+- Rust：非 200 应答即使带合法 DNS 报文也会进缓存并被当 200 回放；现在只缓存 200
+- Rust：`CACHE_MAX_TTL` 大于 `u32::MAX` 时截断为 0，导致缓存不命中；现在钳制到 `u32::MAX`
+- Rust：只监听 Ctrl-C，systemd 的 SIGTERM 会直接杀进程；现在同时处理 SIGTERM，并用 `graceful_shutdown` 排空在途请求
+- Rust：双监听时其中一个绑定失败会被忽略，进程带着半套监听继续运行；现在用 `JoinSet` 监听全部任务，任一失败立即退出
+- Rust：上游重定向可降级到明文内网或取回代理自身 `/metrics`；现在只跟随 HTTPS 公网地址，阻断私网、回环、链路本地与元数据地址（测试可用 `UPSTREAM_ALLOW_PRIVATE_REDIRECTS` 显式放行私有 HTTPS mock）
+- Rust：`UPSTREAM_CA_FILE` 只信任 PEM bundle 的第一张证书；现在全部加入信任库
+- `scripts/dev-server.bat` 启动时未设置 `HEALTH_PATH`，浏览器打开的 `/healthz` 返回伪装 404；现在自动开启 `/healthz` 与 `/metrics`
 
 ### 改进
 

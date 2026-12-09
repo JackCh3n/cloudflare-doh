@@ -65,8 +65,8 @@ func TestReservedPathsMatchExactly(t *testing.T) {
 	}
 	w := httptest.NewRecorder()
 	s.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "https://doh.example.com/healthz", nil))
-	if w.Code != http.StatusOK || w.Body.String() != "ok" {
-		t.Errorf("/healthz 应返回 200 ok，实际 %d %q", w.Code, w.Body.String())
+	if w.Code != http.StatusOK || w.Body.String() != "ok "+version {
+		t.Errorf("/healthz 应返回 200 ok <version>，实际 %d %q", w.Code, w.Body.String())
 	}
 }
 
@@ -373,8 +373,8 @@ func TestServerTLS(t *testing.T) {
 		if err != nil {
 			return err
 		}
-		if !strings.Contains(string(body), "200 OK") || !strings.HasSuffix(string(body), "ok") {
-			return errors.New("健康检查应返回 200 ok，实际 " + string(body))
+		if !strings.Contains(string(body), "200 OK") || !strings.HasSuffix(string(body), "ok "+version) {
+			return errors.New("健康检查应返回 200 ok <version>，实际 " + string(body))
 		}
 		return nil
 	}

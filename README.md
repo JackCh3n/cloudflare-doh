@@ -396,7 +396,7 @@ https://github.com/JackCh3n/cloudflare-doh/releases/latest/download/doh-proxy-li
 # 最简启动（HTTP :8080，TLS 交给前置 CDN/反代终结）
 docker run -d --name doh-proxy -p 8080:8080 --restart unless-stopped \
   ghcr.io/jackch3n/cloudflare-doh:latest
-curl http://127.0.0.1:8080/healthz
+curl http://127.0.0.1:8080/healthz   # -> ok 1.17.0（Rust 版可用 NODE_NAME 追加 node=jp/kr）
 
 # 容器内直接开 TLS（AdGuard Home 等只认 https 的客户端可用）
 docker run -d --name doh-proxy -p 8443:8080 \
